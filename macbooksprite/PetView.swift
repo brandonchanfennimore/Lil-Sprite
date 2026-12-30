@@ -33,8 +33,8 @@ struct PetView: View {
 
     @State private var frameTick: Int = 0
 
-    // Long-run targeting (prevents short back-and-forth)
-    @State private var runTargetX: CGFloat? = nil
+    // Cursor is over the pet
+    @State private var hovering: Bool = false
 
     // Visual sizes
     private let spriteSize: CGFloat = 72   // matches SIZE in art/pet.py
@@ -94,6 +94,8 @@ struct PetView: View {
             .resizable()
             .frame(width: spriteSize, height: spriteSize)
             .scaleEffect(x: goingRight ? 1 : -1, y: 1)
+            .opacity(hovering ? 0.35 : 1)
+            .animation(.easeInOut(duration: 0.15), value: hovering)
     }
 
     // MARK: - Speech bubble
@@ -140,6 +142,7 @@ struct PetView: View {
         Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { _ in
             Task { @MainActor in
                 frameTick += 1
+                updateHover()
 
                 // Step the walk cycle and the position together (30fps) so feet stay planted
                 if state == .running, frameTick % 2 == 0 {
@@ -162,26 +165,27 @@ struct PetView: View {
     @MainActor
     private func startRunAroundScreenBehavior() {
         state = .running
-        pickFarRunTarget()
+        goingRight = Bool.random()
+        pos.y = groundY()
     }
 
     @MainActor
     private func updateRunMovement() {
-        guard let targetX = runTargetX else {
-            pickFarRunTarget()
-            return
+        pos.x += goingRight ? stepPerFrame : -stepPerFrame
+
+        // Once fully off one side, come back in from the other
+        let half = spriteSize / 2
+        let lap = canvasSize.width + spriteSize
+        if pos.x > canvasSize.width + half {
+            pos.x -= lap
+            pos.y = groundY()  // the Dock may have moved or resized
+        } else if pos.x < -half {
+            pos.x += lap
+            pos.y = groundY()
         }
 
-        let dx = targetX - pos.x
-        goingRight = dx >= 0
-
-        // If we'd pass target, snap to it and turn around
-        if abs(dx) <= stepPerFrame {
-            pos.x = targetX
-            pickFarRunTarget()
-        } else {
-            pos.x += goingRight ? stepPerFrame : -stepPerFrame
-        }
+        // Don't stop for a break while partly off screen
+        guard pos.x >= half, pos.x <= canvasSize.width - half else { return }
 
         // Occasionally switch behavior
         if Int.random(in: 0...600) == 0 {
@@ -193,13 +197,16 @@ struct PetView: View {
         }
     }
 
+    /// The window is click-through, so it gets no hover events; compare the cursor position instead.
     @MainActor
-    private func pickFarRunTarget() {
-        let half = spriteSize / 2
-        // Force a full cross-window move left/right (prevents tiny bounces)
-        runTargetX = (pos.x < canvasSize.width / 2) ? canvasSize.width - half : half
-        // Re-check each pass in case the Dock moved or resized
-        pos.y = groundY()
+    private func updateHover() {
+        guard let frame = model.window?.frame else { return }
+        let mouse = NSEvent.mouseLocation
+        let cursor = CGPoint(x: mouse.x - frame.minX, y: frame.maxY - mouse.y)
+        let body = CGRect(x: pos.x - spriteSize / 2, y: pos.y - spriteSize / 2, width: spriteSize, height: spriteSize)
+            .insetBy(dx: 10, dy: 2)
+        let inside = body.contains(cursor)
+        if inside != hovering { hovering = inside }
     }
 
     /// Feet on the bottom of the window, or on top of the Dock when it covers that edge.
