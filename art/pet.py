@@ -1,0 +1,278 @@
+"""Builds the low-poly pet, saves pet.blend, and renders its frames into the asset catalog.
+
+Run: /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P art/pet.py
+The pet faces -Y and stands about 1.8 heads tall. Body measurements are in
+reference-sheet pixels, scaled by K.
+Timeline: walk frames, then 8 idle frames, then 1 stand frame.
+"""
+import json
+import os
+from math import cos, pi, radians, sin, tan
+
+import bpy
+from mathutils import Vector
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ASSETS = os.path.join(HERE, "../macbooksprite/Assets.xcassets")
+SIZE = 72           # rendered pixels; PetView.spriteSize must match
+ORTHO = 18.3        # world units across the frame
+OUTLINE = 0.3
+K = 15.5 / 382      # reference-sheet pixels to world units
+WALK = 14           # frames per walk cycle; must match PetView.runFrames
+STEP = 2            # pixels the pet moves per walk frame; must match PetView.stepPerFrame
+YAW = radians(40)   # how far the pet turns toward its walking direction
+PITCH = radians(8)  # camera looks down by this much
+LIGHT = Vector((-0.4, -0.8, 0.7)).normalized()
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+
+
+def rgb(h):
+    def lin(c):
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+    return tuple(lin(int(h[i:i + 2], 16) / 255) for i in (0, 2, 4)) + (1,)
+
+
+def toon(name, *stops):
+    """Unlit material; each face takes one flat tone from its angle to LIGHT."""
+    m = bpy.data.materials.new(name)
+    m.use_nodes = True
+    n, l = m.node_tree.nodes, m.node_tree.links
+    n.clear()
+    out, em = n.new("ShaderNodeOutputMaterial"), n.new("ShaderNodeEmission")
+    l.new(em.outputs[0], out.inputs[0])
+    if len(stops) == 1:
+        em.inputs[0].default_value = rgb(stops[0][1])
+        return m
+    geo, dot, ramp = (n.new(t) for t in ("ShaderNodeNewGeometry", "ShaderNodeVectorMath", "ShaderNodeValToRGB"))
+    dot.operation = "DOT_PRODUCT"
+    dot.inputs[1].default_value = LIGHT
+    ramp.color_ramp.interpolation = "CONSTANT"
+    els = ramp.color_ramp.elements
+    while len(els) < len(stops):
+        els.new(0.5)
+    for e, (pos, col) in zip(els, stops):
+        e.position, e.color = pos, rgb(col)
+    l.new(geo.outputs["True Normal"], dot.inputs[0])
+    l.new(dot.outputs["Value"], ramp.inputs[0])
+    l.new(ramp.outputs[0], em.inputs[0])
+    return m
+
+
+def outline_mat():
+    """Dark on back faces, invisible on front faces: an inverted-hull outline."""
+    m = toon("outline", (0, "4a2c1d"))
+    n, l = m.node_tree.nodes, m.node_tree.links
+    em = next(x for x in n if x.type == "EMISSION")
+    out = next(x for x in n if x.type == "OUTPUT_MATERIAL")
+    geo, clear, mix = (n.new(t) for t in ("ShaderNodeNewGeometry", "ShaderNodeBsdfTransparent", "ShaderNodeMixShader"))
+    l.new(geo.outputs["Backfacing"], mix.inputs[0])
+    l.new(clear.outputs[0], mix.inputs[1])
+    l.new(em.outputs[0], mix.inputs[2])
+    l.new(mix.outputs[0], out.inputs[0])
+    return m
+
+
+SKIN = toon("skin", (0, "a87d55"), (0.12, "c9a878"), (0.45, "e0cba0"), (0.86, "f3e5c0"))
+INK = toon("ink", (0, "2a1712"))
+BLUSH = toon("blush", (0, "e39a7c"))
+LINE = outline_mat()
+
+
+def link(ob, parent):
+    scene.collection.objects.link(ob)
+    ob.parent = parent
+    return ob
+
+
+def pivot(name, loc, parent=None):
+    ob = link(bpy.data.objects.new(name, None), parent)
+    ob.location = loc
+    return ob
+
+
+def loft(name, parent, loc, rings, seg=10, tilt=0.0):
+    """Faceted tube plus outline hull. Rings are (z, half width, front, back, x offset) in sheet pixels."""
+    fit = 1 / cos(pi / seg)  # a facet, not a seam, faces front
+    verts = []
+    for z, rx, front, back, cx in rings:
+        for i in range(seg):
+            a = 2 * pi * (i + 0.5) / seg
+            y = sin(a)
+            verts.append(Vector((cx + rx * fit * cos(a), (front if y < 0 else back) * fit * y, z)) * K)
+    n = len(rings)
+    faces = [(r * seg + i, (r + 1) * seg + i, (r + 1) * seg + (i + 1) % seg, r * seg + (i + 1) % seg)
+             for r in range(n - 1) for i in range(seg)]
+    faces += [tuple(range(seg)), tuple(reversed(range((n - 1) * seg, n * seg)))]
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)  # rings run top to bottom
+    me.materials.append(SKIN)
+    ob = link(bpy.data.objects.new(name, me), parent)
+    ob.location = Vector(loc) * K
+    ob.rotation_euler.y = tilt
+    hull = link(bpy.data.objects.new(name + "_outline", me.copy()), ob)
+    for v, src in zip(hull.data.vertices, me.vertices):
+        v.co += src.normal * OUTLINE
+    hull.data.materials[0] = LINE
+    return ob
+
+
+def ball(name, parent, loc, rx, ry, rz, seg=8, tilt=0.0):
+    lat = [radians(d) for d in (75, 45, 15, -15, -45, -75)]
+    return loft(name, parent, loc, [(rz * sin(a), rx * cos(a), ry * cos(a), ry * cos(a), 0) for a in lat], seg, tilt)
+
+
+def decal(name, target, x, z, w, h, mat, sides=4):
+    """Flat shape sitting on the front of target, at x/z in target space."""
+    ok, hit, nrm, _ = target.ray_cast(Vector((x, -50, z)), Vector((0, 1, 0)))
+    assert ok, name
+    off = pi / 4 if sides == 4 else 0
+    k = 2 ** 0.5 if sides == 4 else 1
+    verts = []
+    for i in range(sides):
+        dx = k * w / 2 * cos(off + 2 * pi * i / sides)
+        dz = k * h / 2 * sin(off + 2 * pi * i / sides)
+        # Slide along the facet's plane so the shape stays undistorted from the front.
+        dy = -(nrm.x * dx + nrm.z * dz) / nrm.y
+        # Cancel the camera pitch, or level brows render tilted.
+        verts.append(hit + nrm * 0.2 + Vector((dx, dy, dz - dy * tan(PITCH))))
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], [range(sides)])
+    me.materials.append(mat)
+    link(bpy.data.objects.new(name, me), target)
+
+
+root = pivot("pet", (0, 0, 0))
+HIP = 83 * K
+hips = pivot("hips", (0, 0, HIP), root)
+loft("torso", hips, (0, 0, 0), [(82, 30, 24, 24, 0), (68, 40, 33, 33, 0), (30, 43, 33, 33, 0),
+                               (0, 58, 38, 38, 0), (-22, 50, 34, 34, 0), (-34, 20, 20, 20, 0)])
+neck = pivot("neck", (0, 0, 77 * K), hips)
+head = loft("head", neck, (0, 0, 0), [
+    (220, 30, 30, 30, 0), (212, 61, 57, 62, 0), (184, 97, 104, 102, 0), (123, 110, 114, 115, 0),
+    (83, 117, 113, 115, 0), (62, 112, 118, 112, 0), (33, 91, 113, 99, 0), (10, 54, 72, 68, 0),
+    (0, 20, 26, 26, 0)], seg=12)
+for s in (-1, 1):
+    ball("ear", neck, (s * 118, 2, 66), 37, 25, 43, tilt=s * radians(12))
+bpy.context.view_layer.update()
+for s in (-1, 1):
+    decal("brow", head, s * 1.9, 4.75, 1.9, 0.7, INK)
+    decal("eye", head, s * 1.6, 2.85, 0.95, 1.9, INK)
+    decal("blush", head, s * 2.9, 1.75, 1.4, 0.8, BLUSH, sides=8)
+
+arms, legs, strides = [], [], []
+for s in (-1, 1):
+    a = pivot("arm", (s * 34 * K, 0, 64 * K), hips)
+    down = -s * radians(52)  # sleeves run diagonally out from the shoulder
+    loft("sleeve", a, (0, 0, 0), [(6, 10, 10, 10, 0), (-4, 16, 16, 16, 0), (-58, 24, 22, 22, 0),
+                                 (-66, 14, 14, 14, 0)], seg=8, tilt=down)
+    ball("hand", a, (s * 66, 0, -49), 34, 32, 34)
+    arms.append(a)
+    g = pivot("leg", (0, 0, HIP), root)
+    loft("leg", g, (0, 0, 0), [(6, 22, 26, 26, s * 32), (-10, 31, 36, 36, s * 35), (-66, 36, 40, 40, s * 51),
+                              (-74, 40, 52, 42, s * 52), (-83, 40, 52, 42, s * 52)], seg=8)
+    # Slide the sole forward (-Y) by leaning the leg, which keeps the foot flat.
+    strides.append([])
+    for ob in (g.children[0], g.children[0].children[0]):
+        ob.shape_key_add(name="Basis")
+        key = ob.shape_key_add(name="stride")
+        key.slider_min, key.slider_max = -5, 5
+        for pt in key.data:
+            pt.co.y += min(pt.co.z, 0) / HIP
+        strides[-1].append(key)
+    legs.append(g)
+
+
+def pose(frame, yaw=0.0, bob=0.0, roll=0.0, nod=0.0, arm=(0, 0), lift=(0, 0), stride=(0, 0), step=(0, 0)):
+    root.rotation_euler.z = radians(yaw)
+    hips.location.z = HIP + bob
+    hips.rotation_euler.y = radians(roll)
+    neck.rotation_euler = (radians(nod), radians(-roll * 0.4), 0)
+    for i, s in enumerate((-1, 1)):
+        arms[i].rotation_euler = (radians(arm[i]), radians(-s * lift[i]), 0)
+        for key in strides[i]:
+            key.value = stride[i]
+            key.keyframe_insert("value", frame=frame)
+        legs[i].location.z = HIP + step[i]
+    for ob in (root, hips, neck, *arms, *legs):
+        ob.keyframe_insert("rotation_euler", frame=frame)
+        ob.keyframe_insert("location", frame=frame)
+
+
+# A planted foot must slide back exactly as fast as the pet moves forward on screen.
+# Each foot is planted for half the cycle, so REACH is a quarter of the cycle's travel.
+REACH = STEP * WALK / 4 / (SIZE / ORTHO) / sin(YAW)
+
+
+def foot(phase):
+    """How far ahead and how high a foot is for a phase in 0..1; planted during the first half."""
+    if phase < 0.5:
+        return REACH * (1 - 4 * phase), 0.0
+    u = phase * 2 - 1
+    return -REACH * cos(pi * u), 0.9 * sin(pi * u)
+
+
+for f in range(WALK):
+    p = f / WALK
+    t = 2 * pi * p
+    (a0, z0), (a1, z1) = foot(p), foot((p + 0.5) % 1)
+    pose(f, yaw=YAW * 180 / pi, bob=-0.35 * abs(cos(t)), roll=3 * sin(t), nod=1.5 * cos(2 * t),
+         arm=(32 * cos(t), -32 * cos(t)), stride=(a0, a1), step=(z0, z1))
+for f in range(8):
+    sw = sin(2 * pi * f / 8)
+    pose(WALK + f, bob=0.2 * abs(sw), roll=5 * sw, lift=(16 + 24 * sw, 16 - 24 * sw),
+         step=(0.6 * max(0, sw), 0.6 * max(0, -sw)))
+pose(WALK + 8)
+
+cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
+scene.collection.objects.link(cam)
+cam.data.type = "ORTHO"
+cam.data.ortho_scale = ORTHO
+cam.location = Vector((0, 0, 7.8)) + Vector((0, -cos(PITCH), sin(PITCH))) * 40
+cam.rotation_euler.x = pi / 2 - PITCH
+scene.camera = cam
+
+scene.render.engine = "CYCLES"
+scene.cycles.samples = 1                 # one hard sample per pixel = no anti-aliasing
+scene.cycles.use_adaptive_sampling = False
+scene.cycles.use_denoising = False
+scene.cycles.pixel_filter_type = "BOX"
+scene.cycles.filter_width = 0.01
+scene.cycles.transparent_max_bounces = 32
+scene.render.resolution_x = scene.render.resolution_y = SIZE
+scene.render.film_transparent = True
+scene.render.image_settings.file_format = "PNG"
+scene.render.image_settings.color_mode = "RGBA"
+scene.view_settings.view_transform = "Standard"
+scene.frame_start, scene.frame_end = 0, WALK + 8
+
+# Check: a planted foot plus the pet's own movement must stay put on screen.
+soles = [[], []]
+for f in range(WALK):
+    scene.frame_set(f)
+    dg = bpy.context.evaluated_depsgraph_get()
+    for i, g in enumerate(legs):
+        ob = g.children[0].evaluated_get(dg)
+        low = [ob.matrix_world @ v.co for v in ob.data.vertices[-8:]]
+        soles[i].append((sum(v.x for v in low) / 8 * SIZE / ORTHO + f * STEP, min(v.z for v in low)))
+for i, first in enumerate((0, WALK // 2)):
+    xs, zs = zip(*soles[i][first:first + WALK // 2])
+    print("SLIP px", i, max(xs) - min(xs), "sole height", min(zs), max(zs))
+    assert max(xs) - min(xs) < 0.01 and max(map(abs, zs)) < 0.01, "planted foot slides"
+
+names = [f"pet3d_walk{i}" for i in range(WALK)] + [f"pet3d_idle{i}" for i in range(8)] + ["pet3d_stand"]
+for f, name in enumerate(names):
+    d = os.path.join(ASSETS, name + ".imageset")
+    os.makedirs(d, exist_ok=True)
+    scene.frame_set(f)
+    scene.render.filepath = os.path.join(d, name + ".png")
+    bpy.ops.render.render(write_still=True)
+    with open(os.path.join(d, "Contents.json"), "w") as fh:
+        json.dump({"images": [{"filename": name + ".png", "idiom": "universal", "scale": "1x"}],
+                   "info": {"author": "xcode", "version": 1}}, fh, indent=2)
+
+scene.render.filepath = "//render_"
+scene.frame_set(0)
+bpy.context.preferences.filepaths.save_version = 0
+bpy.ops.wm.save_as_mainfile(filepath=os.path.join(HERE, "pet.blend"))

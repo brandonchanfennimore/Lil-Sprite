@@ -28,7 +28,7 @@ final class PetWindowController: NSWindowController {
 
 
         window.isOpaque = false
-        window.backgroundColor = .black
+        window.backgroundColor = .clear
         window.hasShadow = false
 
         // Keep the pet above normal windows

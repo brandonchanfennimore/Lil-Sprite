@@ -4,8 +4,8 @@ import AppKit
 // Behaviors / states
 enum PetState {
     case running
-    case idleStanding      // static frontstanding
-    case idleAnimating     // 2-frame idle animation
+    case idleStanding      // static front pose
+    case idleAnimating     // looping idle waddle
 }
 
 struct PetView: View {
@@ -14,8 +14,9 @@ struct PetView: View {
     // Position in window coordinates (NOT screen coords)
     @State private var pos: CGPoint = .zero
 
-    // Keep your current speed
-    @State private var velocity: CGFloat = 2.0
+    // Distance per walk frame. The legs are animated for exactly this stride, so
+    // change it together with STEP in art/pet.py or the feet will slide.
+    private let stepPerFrame: CGFloat = 2
     @State private var goingRight: Bool = true
 
     @State private var isTalking: Bool = false
@@ -27,34 +28,25 @@ struct PetView: View {
     // Running animation frames
     @State private var runFrame: Int = 0
 
-    // Idle animation frames (2 pngs)
+    // Idle animation frames
     @State private var idleFrame: Int = 0
 
     @State private var frameTick: Int = 0
 
     // Long-run targeting (prevents short back-and-forth)
-    @State private var runTarget: CGPoint? = nil
-
-    // Axis movement flag (no diagonals)
-    @State private var movingHorizontally: Bool = true
+    @State private var runTargetX: CGFloat? = nil
 
     // Visual sizes
-    private let spriteSize: CGFloat = 40
-    private let bubbleOffset = CGSize(width: 36, height: 36)
+    private let spriteSize: CGFloat = 72   // matches SIZE in art/pet.py
+    private let bubbleOffset = CGSize(width: 36, height: -50)
 
     // Window/canvas size (matches your Rectangle frame)
     private let canvasSize = CGSize(width: 1475, height: 925)
 
-    // MARK: - ASSET NAMES (NO .png)
-    private let runA = "rightwalking1"
-    private let runB = "rightwalking2"
-
-    // 2) standing still
-    private let standFront = "frontstanding"
-
-    // 3) idle 2-frame animation (CHANGE THESE TWO)
-    private let idleA = "idle1"   // <-- replace with your asset name
-    private let idleB = "idle2"   // <-- replace with your asset name
+    // MARK: - ASSET NAMES (rendered by art/pet.py)
+    private let runFrames = (0..<14).map { "pet3d_walk\($0)" }
+    private let idleFrames = (0..<8).map { "pet3d_idle\($0)" }
+    private let standFront = "pet3d_stand"
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -77,8 +69,7 @@ struct PetView: View {
         }
         .onAppear {
             // Start centered so you can SEE it roam
-            pos = CGPoint(x: canvasSize.width / 2, y: canvasSize.height / 2)
-            clampPosIntoBounds()
+            pos.x = canvasSize.width / 2
             startLoop()
             startRunAroundScreenBehavior()
         }
@@ -91,11 +82,11 @@ struct PetView: View {
 
         switch state {
         case .running:
-            assetName = (runFrame == 0) ? runA : runB
+            assetName = runFrames[runFrame]
         case .idleStanding:
             assetName = standFront
         case .idleAnimating:
-            assetName = (idleFrame == 0) ? idleA : idleB
+            assetName = idleFrames[idleFrame]
         }
 
         return Image(assetName)
@@ -150,26 +141,22 @@ struct PetView: View {
             Task { @MainActor in
                 frameTick += 1
 
-                // Running walk cycle (~6fps)
-                if state == .running, frameTick % 10 == 0 {
-                    runFrame = 1 - runFrame
+                // Step the walk cycle and the position together (30fps) so feet stay planted
+                if state == .running, frameTick % 2 == 0 {
+                    runFrame = (runFrame + 1) % runFrames.count
+                    updateRunMovement()
                 }
 
-                // Idle anim cycle (~3fps)
-                if state == .idleAnimating, frameTick % 20 == 0 {
-                    idleFrame = 1 - idleFrame
+                // Idle anim cycle (7.5fps)
+                if state == .idleAnimating, frameTick % 8 == 0 {
+                    idleFrame = (idleFrame + 1) % idleFrames.count
                 }
-
-                // Only move in running mode
-                guard state == .running else { return }
-
-                updateRunMovement()
             }
         }
     }
 
     // =========================================================
-    // 1) BEHAVIOR: run around screen (NO diagonals)
+    // 1) BEHAVIOR: run left and right along the ground
     // =========================================================
 
     @MainActor
@@ -180,43 +167,28 @@ struct PetView: View {
 
     @MainActor
     private func updateRunMovement() {
-        guard let target = runTarget else {
+        guard let targetX = runTargetX else {
             pickFarRunTarget()
             return
         }
 
-        if movingHorizontally {
-            let dx = target.x - pos.x
-            goingRight = dx >= 0
-            let step = (dx >= 0) ? velocity : -velocity
+        let dx = targetX - pos.x
+        goingRight = dx >= 0
 
-            // If we'd pass target, snap to it
-            if abs(dx) <= abs(step) {
-                pos.x = target.x
-                pickFarRunTarget()
-            } else {
-                pos.x += step
-            }
+        // If we'd pass target, snap to it and turn around
+        if abs(dx) <= stepPerFrame {
+            pos.x = targetX
+            pickFarRunTarget()
         } else {
-            let dy = target.y - pos.y
-            let step = (dy >= 0) ? velocity : -velocity
-
-            if abs(dy) <= abs(step) {
-                pos.y = target.y
-                pickFarRunTarget()
-            } else {
-                pos.y += step
-            }
+            pos.x += goingRight ? stepPerFrame : -stepPerFrame
         }
 
-        clampPosIntoBounds()
-
         // Occasionally switch behavior
-        if Int.random(in: 0...1200) == 0 {
+        if Int.random(in: 0...600) == 0 {
             if Bool.random() {
                 standStillFrontBehavior()
             } else {
-                idleTwoFrameBehavior()
+                idleWaddleBehavior()
             }
         }
     }
@@ -224,27 +196,24 @@ struct PetView: View {
     @MainActor
     private func pickFarRunTarget() {
         let half = spriteSize / 2
-        let minX = half
-        let maxX = canvasSize.width - half
-        let minY = half
-        let maxY = canvasSize.height - half
+        // Force a full cross-window move left/right (prevents tiny bounces)
+        runTargetX = (pos.x < canvasSize.width / 2) ? canvasSize.width - half : half
+        // Re-check each pass in case the Dock moved or resized
+        pos.y = groundY()
+    }
 
-        // Choose axis
-        movingHorizontally = Bool.random()
-
-        if movingHorizontally {
-            // Force a full cross-window move left/right (prevents tiny bounces)
-            let x: CGFloat = (pos.x < canvasSize.width / 2) ? maxX : minX
-            runTarget = CGPoint(x: x, y: pos.y)
-        } else {
-            // Force a full cross-window move up/down
-            let y: CGFloat = (pos.y < canvasSize.height / 2) ? maxY : minY
-            runTarget = CGPoint(x: pos.x, y: y)
+    /// Feet on the bottom of the window, or on top of the Dock when it covers that edge.
+    @MainActor
+    private func groundY() -> CGFloat {
+        var dock: CGFloat = 0
+        if let window = model.window, let screen = window.screen ?? NSScreen.main {
+            dock = max(0, screen.visibleFrame.minY - window.frame.minY)
         }
+        return canvasSize.height - dock - spriteSize / 2
     }
 
     // =========================================================
-    // 2) BEHAVIOR: static stand (frontstanding) 30–60s
+    // 2) BEHAVIOR: static stand 30–60s
     // =========================================================
 
     @MainActor
@@ -261,11 +230,11 @@ struct PetView: View {
     }
 
     // =========================================================
-    // 3) BEHAVIOR: idle 2-frame anim (no movement) 30–60s
+    // 3) BEHAVIOR: idle waddle (no movement) 30–60s
     // =========================================================
 
     @MainActor
-    private func idleTwoFrameBehavior() {
+    private func idleWaddleBehavior() {
         state = .idleAnimating
         idleFrame = 0
         saySomethingQuick()
@@ -292,14 +261,5 @@ struct PetView: View {
                 }
             }
         }
-    }
-
-    // MARK: - Bounds
-
-    @MainActor
-    private func clampPosIntoBounds() {
-        let half = spriteSize / 2
-        pos.x = min(max(pos.x, half), canvasSize.width - half)
-        pos.y = min(max(pos.y, half), canvasSize.height - half)
     }
 }
