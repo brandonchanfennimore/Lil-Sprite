@@ -24,10 +24,10 @@ enum PetState {
         }
     }
 
-    /// 60 Hz ticks each frame stays up.
+    /// 60 Hz ticks each frame stays up. Walking follows the speed setting instead.
     var ticksPerFrame: Int {
         switch self {
-        case .running:  return 2
+        case .running:  return 1  // unused
         case .typing:   return 6
         case .waking:   return 9
         case .reading, .sleeping: return 12
@@ -51,6 +51,12 @@ enum PetState {
 struct PetView: View {
     @EnvironmentObject var model: PetWindowModel
 
+    // Sliders in SettingsView
+    @AppStorage(PetSettings.heightKey) private var walkHeight = PetSettings.height
+    @AppStorage(PetSettings.speedKey) private var walkSpeed = PetSettings.speed
+    @AppStorage(PetSettings.transparencyKey) private var hoverTransparency = PetSettings.transparency
+    @AppStorage(PetSettings.marginKey) private var idleMargin = PetSettings.margin
+
     // Position in window coordinates (NOT screen coords)
     @State private var pos: CGPoint = .zero
 
@@ -67,6 +73,9 @@ struct PetView: View {
 
     // Index into state.frames
     @State private var frame: Int = 0
+
+    // Progress toward the next frame; it advances each time this reaches 1
+    @State private var framePhase: Double = 0
 
     @State private var frameTick: Int = 0
 
@@ -90,9 +99,6 @@ struct PetView: View {
     private let spriteSize: CGFloat = 72   // matches SIZE in art/pet.py
     private let bubbleOffset = CGSize(width: 36, height: -50)
 
-    // How far from the left and right edges he may stop; everywhere else he keeps walking
-    private let sideZone: CGFloat = 150
-
     // Window/canvas size (matches your Rectangle frame)
     private let canvasSize = CGSize(width: 1475, height: 925)
 
@@ -115,6 +121,7 @@ struct PetView: View {
                     .transition(.opacity)
             }
         }
+        .onChange(of: walkHeight) { pos.y = groundY() }
         .onAppear {
             // Start centered so you can SEE it roam
             pos.x = canvasSize.width / 2
@@ -134,7 +141,7 @@ struct PetView: View {
             .resizable()
             .frame(width: spriteSize, height: spriteSize)
             .scaleEffect(x: mirrored ? -1 : 1, y: 1)
-            .opacity(hovering ? 0.35 : 1)
+            .opacity(hovering ? 1 - hoverTransparency : 1)
             .animation(.easeInOut(duration: 0.15), value: hovering)
     }
 
@@ -162,7 +169,8 @@ struct PetView: View {
         // desired bubble spot
         // Lean toward the middle so text near an edge isn't cut off
         let desiredX = pos.x + (pos.x > canvasSize.width / 2 ? -bubbleOffset.width : bubbleOffset.width)
-        let desiredY = pos.y + bubbleOffset.height
+        // Above his head, or below his feet when he walks near the top
+        let desiredY = pos.y + (pos.y < 110 ? -bubbleOffset.height : bubbleOffset.height)
 
         // keep bubble roughly in bounds
         let half = spriteSize / 2
@@ -187,7 +195,13 @@ struct PetView: View {
 
                 if frameTick % 15 == 0 { updateActivity(elapsed: 0.25) }
 
-                guard frameTick % state.ticksPerFrame == 0 else { return }
+                // Speed changes how fast steps play, never their length, so feet stay planted
+                framePhase += state == .running
+                    ? walkSpeed / (stepPerFrame * 60)
+                    : 1 / Double(state.ticksPerFrame)
+                guard framePhase > 0.999 else { return }  // tolerates rounding in the sum
+                framePhase = max(0, framePhase - 1)
+
                 if state == .waking, frame == state.frames.count - 1 {
                     startRunAroundScreenBehavior()
                     return
@@ -226,8 +240,9 @@ struct PetView: View {
             pos.y = groundY()
         }
 
-        // Take a break on a bit under half of the passes through a side
-        if atSide, Int.random(in: 0..<100) == 0 {
+        // Take a break on a bit under half of the passes through a side, however wide it is
+        let framesInSide = (idleMargin - spriteSize / 2) / stepPerFrame
+        if atSide, Double.random(in: 0..<1) < 0.6 / framesInSide {
             takeBreak(Bool.random() ? .idleStanding : .idleAnimating)
         }
     }
@@ -244,26 +259,31 @@ struct PetView: View {
         if inside != hovering { hovering = inside }
     }
 
-    /// Feet on the bottom of the window, or on top of the Dock when it covers that edge.
+    /// Height setting mapped between the Dock (or the window's bottom edge) and the menu bar.
     @MainActor
     private func groundY() -> CGFloat {
         var dock: CGFloat = 0
+        var menuBar: CGFloat = 0
         if let window = model.window, let screen = window.screen ?? NSScreen.main {
             dock = max(0, screen.visibleFrame.minY - window.frame.minY)
+            menuBar = max(0, window.frame.maxY - screen.visibleFrame.maxY)
         }
-        return canvasSize.height - dock - spriteSize / 2
+        let lowest = canvasSize.height - dock - spriteSize / 2
+        let highest = menuBar + spriteSize / 2
+        return lowest - (lowest - highest) * walkHeight
     }
 
     /// Near the left or right edge but fully on screen: the only places he may stop.
     private var atSide: Bool {
         let fromEdge = min(pos.x, canvasSize.width - pos.x)
-        return fromEdge >= spriteSize / 2 && fromEdge <= sideZone
+        return fromEdge >= spriteSize / 2 && fromEdge <= idleMargin
     }
 
     @MainActor
     private func enter(_ new: PetState) {
         state = new
         frame = 0
+        framePhase = 0
     }
 
     // =========================================================
@@ -294,6 +314,12 @@ struct PetView: View {
         let sinceAny = secondsSince(CGEventType(rawValue: ~0)!)  // kCGAnyInputEventType
         typingFor = sinceKey < busyPause ? typingFor + elapsed : 0
         scrollingFor = sinceScroll < busyPause ? scrollingFor + elapsed : 0
+
+        // The margin was narrowed while he was resting: he no longer may stop here
+        if state != .running, !atSide {
+            startRunAroundScreenBehavior()
+            return
+        }
 
         switch state {
         case .sleeping:

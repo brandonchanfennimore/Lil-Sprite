@@ -18,10 +18,9 @@ struct macbookspriteApp: App {
     }
 
     var body: some Scene {
-        // No normal app window; just a tiny Settings scene so the app is valid.
+        // No normal app window; just the Settings window (⌘,).
         Settings {
-            Text("Desktop Pet running…")
-                .padding()
+            SettingsView()
         }
     }
 }
