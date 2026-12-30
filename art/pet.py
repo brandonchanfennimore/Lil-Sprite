@@ -3,7 +3,7 @@
 Run: /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P art/pet.py
 The pet faces -Y and stands about 1.8 heads tall. Body measurements are in
 reference-sheet pixels, scaled by K.
-Timeline: walk frames, then 8 idle frames, then 1 stand frame.
+Timeline: walk, idle, stand, type, read, sleep, wake (see CLIPS).
 """
 import json
 import os
@@ -78,6 +78,10 @@ SKIN = toon("skin", (0, "a87d55"), (0.12, "c9a878"), (0.45, "e0cba0"), (0.86, "f
 INK = toon("ink", (0, "2a1712"))
 BLUSH = toon("blush", (0, "e39a7c"))
 LINE = outline_mat()
+METAL = toon("metal", (0, "5b6b86"), (0.3, "8496b3"), (0.7, "b4c3d8"))
+COVER = toon("cover", (0, "8f2f2b"), (0.3, "c4473c"), (0.7, "e2685a"))
+PAPER = toon("paper", (0, "cfc6b0"), (0.4, "f6f0e0"))
+WHITE = toon("white", (0, "ffffff"))
 
 
 def link(ob, parent):
@@ -90,6 +94,26 @@ def pivot(name, loc, parent=None):
     ob = link(bpy.data.objects.new(name, None), parent)
     ob.location = loc
     return ob
+
+
+def outlined(ob):
+    hull = link(bpy.data.objects.new(ob.name + "_outline", ob.data.copy()), ob)
+    for v, src in zip(hull.data.vertices, ob.data.vertices):
+        v.co += src.normal * OUTLINE
+    hull.data.materials[0] = LINE
+    return ob
+
+
+def box(name, parent, loc, size, mat, rot=(0, 0, 0)):
+    """Outlined box in world units; rot in degrees."""
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([(x * size[0] / 2, y * size[1] / 2, z * size[2] / 2)
+                    for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)], [],
+                   [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)])
+    me.materials.append(mat)
+    ob = link(bpy.data.objects.new(name, me), parent)
+    ob.location, ob.rotation_euler = loc, [radians(d) for d in rot]
+    return outlined(ob)
 
 
 def loft(name, parent, loc, rings, seg=10, tilt=0.0):
@@ -111,11 +135,7 @@ def loft(name, parent, loc, rings, seg=10, tilt=0.0):
     ob = link(bpy.data.objects.new(name, me), parent)
     ob.location = Vector(loc) * K
     ob.rotation_euler.y = tilt
-    hull = link(bpy.data.objects.new(name + "_outline", me.copy()), ob)
-    for v, src in zip(hull.data.vertices, me.vertices):
-        v.co += src.normal * OUTLINE
-    hull.data.materials[0] = LINE
-    return ob
+    return outlined(ob)
 
 
 def ball(name, parent, loc, rx, ry, rz, seg=8, tilt=0.0):
@@ -140,7 +160,7 @@ def decal(name, target, x, z, w, h, mat, sides=4):
     me = bpy.data.meshes.new(name)
     me.from_pydata(verts, [], [range(sides)])
     me.materials.append(mat)
-    link(bpy.data.objects.new(name, me), target)
+    return link(bpy.data.objects.new(name, me), target)
 
 
 root = pivot("pet", (0, 0, 0))
@@ -156,10 +176,14 @@ head = loft("head", neck, (0, 0, 0), [
 for s in (-1, 1):
     ball("ear", neck, (s * 118, 2, 66), 37, 25, 43, tilt=s * radians(12))
 bpy.context.view_layer.update()
+open_eyes, shut_eyes = [], []
 for s in (-1, 1):
     decal("brow", head, s * 1.9, 4.75, 1.9, 0.7, INK)
-    decal("eye", head, s * 1.6, 2.85, 0.95, 1.9, INK)
+    open_eyes.append(decal("eye", head, s * 1.6, 2.85, 0.95, 1.9, INK))
+    shut_eyes.append(decal("eye_shut", head, s * 1.6, 2.5, 1.6, 0.55, INK))
     decal("blush", head, s * 2.9, 1.75, 1.4, 0.8, BLUSH, sides=8)
+
+mouth = decal("yawn", head, 0, 0.95, 1.3, 1.2, INK, sides=8)
 
 arms, legs, strides = [], [], []
 for s in (-1, 1):
@@ -184,20 +208,63 @@ for s in (-1, 1):
     legs.append(g)
 
 
-def pose(frame, yaw=0.0, bob=0.0, roll=0.0, nod=0.0, arm=(0, 0), lift=(0, 0), stride=(0, 0), step=(0, 0)):
+laptop = pivot("laptop", (0, -3.9, 3.5), root)
+box("base", laptop, (0, 0, 0), (6.4, 3.0, 0.3), METAL)
+box("screen", laptop, (0, -1.9, 1.7), (6.4, 0.3, 3.6), METAL, rot=(14, 0, 0))
+box("logo", laptop, (0, -2.1, 1.8), (1.1, 0.1, 1.1), WHITE, rot=(14, 0, 0))
+
+book = pivot("book", (0, -5.6, 4.6), root)
+for s in (-1, 1):
+    box("cover", book, (s * 1.6, 0.5, 0), (3.3, 0.2, 3.8), COVER, rot=(0, 0, s * 18))
+    box("pages", book, (s * 1.5, 0.75, 0.25), (3.0, 0.25, 3.8), PAPER, rot=(0, 0, s * 18))
+zs = []
+for _ in range(2):
+    z = pivot("z", (0, 0, 0), root)
+    for name, h, w, turn in (("top", 0.75, 1.7, 0), ("slash", 0, 1.7, -45), ("low", -0.75, 1.7, 0)):
+        box(name, z, (0, 0, h), (w, 0.3, 0.35), WHITE, rot=(0, turn, 0))
+    zs.append(z)
+
+SIT = 41 * K  # how far the hips drop when sitting with legs out in front
+
+
+def show(obs, on, frame):
+    for ob in obs:
+        for o in (ob, *ob.children_recursive):
+            o.hide_render = o.hide_viewport = not on
+            o.keyframe_insert("hide_render", frame=frame)
+            o.keyframe_insert("hide_viewport", frame=frame)
+
+
+def pose(frame, yaw=0.0, bob=0.0, roll=0.0, nod=0.0, look=0.0, tilt=0.0, arm=(0, 0), lift=(0, 0), reach=0.0,
+         stride=(0, 0), step=(0, 0), sit=False, shut=False, yawn=False, prop=None, snore=None):
+    """Angles in degrees. reach swings both arms forward, tilt leans the head, snore is a 0..1 phase."""
+    drop = SIT if sit else 0
     root.rotation_euler.z = radians(yaw)
-    hips.location.z = HIP + bob
+    root.location.z = 0.6 if sit else 0  # the camera looks down, so feet stuck out in front sit lower
+    hips.location.z = HIP + bob - drop
     hips.rotation_euler.y = radians(roll)
-    neck.rotation_euler = (radians(nod), radians(-roll * 0.4), 0)
+    neck.rotation_euler = (radians(nod), radians(tilt - roll * 0.4), radians(look))
     for i, s in enumerate((-1, 1)):
-        arms[i].rotation_euler = (radians(arm[i]), radians(-s * lift[i]), 0)
+        arms[i].rotation_euler = (radians(arm[i]), radians(-s * lift[i]), radians(-s * reach))
         for key in strides[i]:
             key.value = stride[i]
             key.keyframe_insert("value", frame=frame)
-        legs[i].location.z = HIP + step[i]
-    for ob in (root, hips, neck, *arms, *legs):
+        legs[i].rotation_euler.x = radians(-80 if sit else 0)
+        legs[i].location.z = HIP + step[i] - drop
+    for i, z in enumerate(zs):
+        u = ((snore or 0) + i / 2) % 1
+        z.location = (6.4 + 0.9 * u + 0.3 * sin(2 * pi * u), -3, 8.8 + 5 * u)
+        z.scale = [0.7 + 0.65 * u] * 3
+        z.keyframe_insert("scale", frame=frame)
+    for ob in (root, hips, neck, *arms, *legs, *zs):
         ob.keyframe_insert("rotation_euler", frame=frame)
         ob.keyframe_insert("location", frame=frame)
+    show([laptop], prop == "laptop", frame)
+    show([book], prop == "book", frame)
+    show(zs, snore is not None, frame)
+    show(open_eyes, not shut, frame)
+    show(shut_eyes, shut, frame)
+    show([mouth], yawn, frame)
 
 
 # A planted foot must slide back exactly as fast as the pet moves forward on screen.
@@ -225,6 +292,30 @@ for f in range(8):
          step=(0.6 * max(0, sw), 0.6 * max(0, -sw)))
 pose(WALK + 8)
 
+# Clip lengths must match the frame lists in PetView.
+CLIPS = {"walk": WALK, "idle": 8, "stand": 1, "type": 8, "read": 16, "sleep": 16, "wake": 12}
+START, total = {}, 0
+for clip, n in CLIPS.items():
+    START[clip] = total
+    total += n
+
+for f in range(8):  # hands tap alternately, one blink
+    tap = 1 if f % 2 else -1
+    pose(START["type"] + f, yaw=50, sit=True, prop="laptop", reach=80, lift=(50 + 13 * tap, 50 - 13 * tap),
+         nod=5 + 1.5 * tap, look=4 * sin(2 * pi * f / 8), shut=f == 5)
+for f in range(16):  # eyes follow the lines, then a page turns
+    turn = max(0, f - 11) / 4
+    pose(START["read"] + f, yaw=-14, sit=True, prop="book", reach=58, lift=(38, 38 + 14 * sin(pi * turn)),
+         nod=7, look=6 * cos(2 * pi * f / 8), shut=f == 10)
+for f in range(16):  # slow breathing
+    b = sin(2 * pi * f / 16)
+    pose(START["sleep"] + f, sit=True, shut=True, snore=f / 16, bob=0.15 * b, nod=11 - 3 * b, tilt=-6,
+         reach=35, lift=(-8 + 3 * b, -8 + 3 * b))
+for f in range(12):  # yawn and stretch, then open eyes
+    up = sin(pi * min(f, 11) / 11) ** 0.6
+    pose(START["wake"] + f, bob=0.7 * up, nod=-9 * up, lift=(48 * up, 48 * up), roll=3 * sin(2 * pi * f / 6) * up,
+         shut=f < 9, yawn=2 <= f <= 8)
+
 cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
 scene.collection.objects.link(cam)
 cam.data.type = "ORTHO"
@@ -245,7 +336,7 @@ scene.render.film_transparent = True
 scene.render.image_settings.file_format = "PNG"
 scene.render.image_settings.color_mode = "RGBA"
 scene.view_settings.view_transform = "Standard"
-scene.frame_start, scene.frame_end = 0, WALK + 8
+scene.frame_start, scene.frame_end = 0, total - 1
 
 # Check: a planted foot plus the pet's own movement must stay put on screen.
 soles = [[], []]
@@ -261,7 +352,7 @@ for i, first in enumerate((0, WALK // 2)):
     print("SLIP px", i, max(xs) - min(xs), "sole height", min(zs), max(zs))
     assert max(xs) - min(xs) < 0.01 and max(map(abs, zs)) < 0.01, "planted foot slides"
 
-names = [f"pet3d_walk{i}" for i in range(WALK)] + [f"pet3d_idle{i}" for i in range(8)] + ["pet3d_stand"]
+names = [f"pet3d_{clip}{i if n > 1 else ''}" for clip, n in CLIPS.items() for i in range(n)]
 for f, name in enumerate(names):
     d = os.path.join(ASSETS, name + ".imageset")
     os.makedirs(d, exist_ok=True)
