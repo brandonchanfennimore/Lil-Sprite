@@ -10,6 +10,11 @@ enum PetState {
     case reading           // you've been scrolling: reads a book
     case sleeping          // you've been away: naps
     case waking            // you're back: yawns once, then walks
+    case falling           // opening: drops from above the screen
+    case landing           // opening: flattened, springs back up once, then walks
+
+    /// Part of the opening, which nothing may interrupt.
+    var isOpening: Bool { self == .falling || self == .landing }
 
     /// Asset names, rendered by art/pet.py (counts must match CLIPS there).
     var frames: [String] {
@@ -21,6 +26,8 @@ enum PetState {
         case .reading:       return Self.read
         case .sleeping:      return Self.sleep
         case .waking:        return Self.wake
+        case .falling:       return Self.fall
+        case .landing:       return Self.land
         }
     }
 
@@ -28,7 +35,8 @@ enum PetState {
     var ticksPerFrame: Int {
         switch self {
         case .running:  return 1  // unused
-        case .typing:   return 6
+        case .typing, .landing: return 6
+        case .falling:  return 4
         case .waking:   return 9
         case .reading, .sleeping: return 12
         case .idleStanding, .idleAnimating: return 8
@@ -42,9 +50,35 @@ enum PetState {
     private static let read = clip("read", 16)
     private static let sleep = clip("sleep", 16)
     private static let wake = clip("wake", 12)
+    private static let fall = clip("fall", 4)
+    private static let land = clip("land", 12)
 
     private static func clip(_ name: String, _ count: Int) -> [String] {
         (0..<count).map { "pet3d_\(name)\($0)" }
+    }
+}
+
+/// Smoke and cracks around the landing spot, rendered by art/pet.py.
+/// Images share the pet's framing, so centering them on the pet lines them up with its feet.
+private enum Slam {
+    static let size = CGSize(width: 240, height: 120)
+    static let smokeFrames = 16
+    static let ticksPerSmokeFrame = 4
+    static let crackFrames = 3
+    static let ticksPerCrackFrame = 2
+    static let fadeStart = 180      // cracks stay 3 s,
+    static let end = 240            // then fade over 1 s
+
+    static func crack(at age: Int) -> String {
+        "pet3d_crack\(min(age / ticksPerCrackFrame, crackFrames - 1))"
+    }
+    static func crackOpacity(at age: Int) -> Double {
+        min(1, Double(end - age) / Double(end - fadeStart))
+    }
+    /// nil once the smoke has cleared
+    static func smoke(_ layer: String, at age: Int) -> String? {
+        let frame = age / ticksPerSmokeFrame
+        return frame < smokeFrames ? "pet3d_smoke\(layer)\(frame)" : nil
     }
 }
 
@@ -82,6 +116,12 @@ struct PetView: View {
     // Tick when a random break is over
     @State private var breakEndTick: Int = 0
 
+    // Opening: fall speed in points per tick, then where and how many ticks ago he hit the ground
+    @State private var fallSpeed: CGFloat = 0
+    @State private var slamPos: CGPoint = .zero
+    @State private var slamAge: Int? = nil
+    private let gravity: CGFloat = 1.1      // points per tick, per tick
+
     // How long you've been typing / scrolling without a real pause, in seconds
     @State private var typingFor: Double = 0
     @State private var scrollingFor: Double = 0
@@ -111,8 +151,18 @@ struct PetView: View {
                 // Debug border (optional): uncomment to see bounds
                 // .overlay(Rectangle().stroke(Color.red.opacity(0.4), lineWidth: 1))
 
+            if let age = slamAge {
+                slamImage(Slam.crack(at: age))
+                    .opacity(Slam.crackOpacity(at: age))
+                slamImage(Slam.smoke("back", at: age))
+            }
+
             petSprite
                 .position(x: pos.x, y: pos.y)
+
+            if let age = slamAge {
+                slamImage(Slam.smoke("front", at: age))
+            }
 
             if isTalking {
                 let bp = bubblePosition()
@@ -121,12 +171,10 @@ struct PetView: View {
                     .transition(.opacity)
             }
         }
-        .onChange(of: walkHeight) { pos.y = groundY() }
+        .onChange(of: walkHeight) { if state != .falling { pos.y = groundY() } }
         .onAppear {
-            // Start centered so you can SEE it roam
-            pos.x = canvasSize.width / 2
+            startOpening()
             startLoop()
-            startRunAroundScreenBehavior()
         }
     }
 
@@ -143,6 +191,17 @@ struct PetView: View {
             .scaleEffect(x: mirrored ? -1 : 1, y: 1)
             .opacity(hovering ? 1 - hoverTransparency : 1)
             .animation(.easeInOut(duration: 0.15), value: hovering)
+    }
+
+    @ViewBuilder
+    private func slamImage(_ name: String?) -> some View {
+        if let name {
+            Image(name)
+                .interpolation(.none)
+                .resizable()
+                .frame(width: Slam.size.width, height: Slam.size.height)
+                .position(x: slamPos.x, y: slamPos.y)
+        }
     }
 
     // MARK: - Speech bubble
@@ -195,6 +254,9 @@ struct PetView: View {
 
                 if frameTick % 15 == 0 { updateActivity(elapsed: 0.25) }
 
+                if let age = slamAge { slamAge = age + 1 < Slam.end ? age + 1 : nil }
+                if state == .falling { updateFall() }
+
                 // Speed changes how fast steps play, never their length, so feet stay planted
                 framePhase += state == .running
                     ? walkSpeed / (stepPerFrame * 60)
@@ -202,8 +264,10 @@ struct PetView: View {
                 guard framePhase > 0.999 else { return }  // tolerates rounding in the sum
                 framePhase = max(0, framePhase - 1)
 
-                if state == .waking, frame == state.frames.count - 1 {
+                if state == .waking || state == .landing, frame == state.frames.count - 1 {
+                    let opening = state == .landing
                     startRunAroundScreenBehavior()
+                    if opening { goingRight = pos.x < canvasSize.width / 2 }  // head into the screen
                     return
                 }
                 frame = (frame + 1) % state.frames.count
@@ -212,6 +276,33 @@ struct PetView: View {
                 if state == .running { updateRunMovement() }
             }
         }
+    }
+
+    // =========================================================
+    // 0) OPENING: fall from above the screen and slam down
+    // =========================================================
+
+    @MainActor
+    private func startOpening() {
+        enter(.falling)
+        goingRight = true
+        // Lands near a side, since he never stops in the middle
+        let inset = min(idleMargin, 150)
+        pos = CGPoint(x: Bool.random() ? inset : canvasSize.width - inset, y: -spriteSize)
+        fallSpeed = 0
+    }
+
+    @MainActor
+    private func updateFall() {
+        guard frameTick > 30 else { return }  // let the app finish launching first
+        fallSpeed += gravity
+        pos.y += fallSpeed
+        let ground = groundY()
+        guard pos.y >= ground else { return }
+        pos.y = ground
+        slamPos = pos
+        slamAge = 0
+        enter(.landing)
     }
 
     // =========================================================
@@ -315,6 +406,8 @@ struct PetView: View {
         typingFor = sinceKey < busyPause ? typingFor + elapsed : 0
         scrollingFor = sinceScroll < busyPause ? scrollingFor + elapsed : 0
 
+        guard !state.isOpening else { return }
+
         // The margin was narrowed while he was resting: he no longer may stop here
         if state != .running, !atSide {
             startRunAroundScreenBehavior()
@@ -327,8 +420,8 @@ struct PetView: View {
                 enter(.waking)
                 say(["oh! hi", "5 more min...", "i was awake"])
             }
-        case .waking:
-            break  // ends by itself after one pass
+        case .waking, .falling, .landing:
+            break  // these end by themselves
         case .typing:
             if sinceKey > busyEnds { startRunAroundScreenBehavior() }
         case .reading:

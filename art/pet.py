@@ -3,10 +3,11 @@
 Run: /Applications/Blender.app/Contents/MacOS/Blender -b --factory-startup -P art/pet.py
 The pet faces -Y and stands about 1.8 heads tall. Body measurements are in
 reference-sheet pixels, scaled by K.
-Timeline: walk, idle, stand, type, read, sleep, wake (see CLIPS).
+Timeline: see CLIPS. The landing smoke and cracks live in a second scene, "fx".
 """
 import json
 import os
+import random
 from math import cos, pi, radians, sin, tan
 
 import bpy
@@ -81,6 +82,9 @@ LINE = outline_mat()
 METAL = toon("metal", (0, "5b6b86"), (0.3, "8496b3"), (0.7, "b4c3d8"))
 COVER = toon("cover", (0, "8f2f2b"), (0.3, "c4473c"), (0.7, "e2685a"))
 PAPER = toon("paper", (0, "cfc6b0"), (0.4, "f6f0e0"))
+SMOKE = toon("smoke", (0, "a9a3a6"), (0.2, "d3ced0"), (0.55, "f7f5f4"))
+ROCK = toon("rock", (0, "5a5058"), (0.3, "857a80"), (0.7, "b3a9ac"))
+CHIP = toon("chip", (0, "d9d2cb"))
 WHITE = toon("white", (0, "ffffff"))
 
 
@@ -236,11 +240,14 @@ def show(obs, on, frame):
 
 
 def pose(frame, yaw=0.0, bob=0.0, roll=0.0, nod=0.0, look=0.0, tilt=0.0, arm=(0, 0), lift=(0, 0), reach=0.0,
-         stride=(0, 0), step=(0, 0), sit=False, shut=False, yawn=False, prop=None, snore=None):
-    """Angles in degrees. reach swings both arms forward, tilt leans the head, snore is a 0..1 phase."""
+         stride=(0, 0), step=(0, 0), sit=False, shut=False, yawn=False, prop=None, snore=None, squash=1.0):
+    """Angles in degrees. reach swings both arms forward, tilt leans the head, snore is a 0..1 phase,
+    squash is height relative to normal (width makes up for it)."""
     drop = SIT if sit else 0
     root.rotation_euler.z = radians(yaw)
     root.location.z = 0.6 if sit else 0  # the camera looks down, so feet stuck out in front sit lower
+    root.scale = (squash ** -0.3, squash ** -0.3, squash)
+    root.keyframe_insert("scale", frame=frame)
     hips.location.z = HIP + bob - drop
     hips.rotation_euler.y = radians(roll)
     neck.rotation_euler = (radians(nod), radians(tilt - roll * 0.4), radians(look))
@@ -293,7 +300,7 @@ for f in range(8):
 pose(WALK + 8)
 
 # Clip lengths must match the frame lists in PetView.
-CLIPS = {"walk": WALK, "idle": 8, "stand": 1, "type": 8, "read": 16, "sleep": 16, "wake": 12}
+CLIPS = {"walk": WALK, "idle": 8, "stand": 1, "type": 8, "read": 16, "sleep": 16, "wake": 12, "fall": 4, "land": 12}
 START, total = {}, 0
 for clip, n in CLIPS.items():
     START[clip] = total
@@ -316,28 +323,53 @@ for f in range(12):  # yawn and stretch, then open eyes
     pose(START["wake"] + f, bob=0.7 * up, nod=-9 * up, lift=(48 * up, 48 * up), roll=3 * sin(2 * pi * f / 6) * up,
          shut=f < 9, yawn=2 <= f <= 8)
 
-cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
-scene.collection.objects.link(cam)
-cam.data.type = "ORTHO"
-cam.data.ortho_scale = ORTHO
-cam.location = Vector((0, 0, 7.8)) + Vector((0, -cos(PITCH), sin(PITCH))) * 40
-cam.rotation_euler.x = pi / 2 - PITCH
-scene.camera = cam
+for f in range(4):  # flailing on the way down
+    w = 1 if f % 2 else -1
+    pose(START["fall"] + f, squash=1.03, lift=(56 + 10 * w, 56 - 10 * w), stride=(1.2 * w, -1.2 * w), nod=-6,
+         roll=3 * w, yawn=True)
+# Flattened by the slam, springs back past full height, wobbles, then shakes it off.
+for f, (sq, lift, roll) in enumerate([(0.5, 34, 0), (0.42, 40, 0), (0.45, 38, 0), (0.55, 30, 0), (0.85, 20, 0),
+                                      (1.05, 10, 0), (1.02, 4, 5), (0.95, 0, -6), (1, 0, 5), (1, 0, -4),
+                                      (1, 0, 2), (1, 0, 0)]):
+    pose(START["land"] + f, squash=sq, lift=(lift, lift), roll=roll, look=-3 * roll, shut=f < 9)
 
-scene.render.engine = "CYCLES"
-scene.cycles.samples = 1                 # one hard sample per pixel = no anti-aliasing
-scene.cycles.use_adaptive_sampling = False
-scene.cycles.use_denoising = False
-scene.cycles.pixel_filter_type = "BOX"
-scene.cycles.filter_width = 0.01
-scene.cycles.transparent_max_bounces = 32
-scene.render.resolution_x = scene.render.resolution_y = SIZE
-scene.render.film_transparent = True
-scene.render.image_settings.file_format = "PNG"
-scene.render.image_settings.color_mode = "RGBA"
-scene.view_settings.view_transform = "Standard"
+
+def studio(sc, width, height):
+    """Camera and crisp-pixel render settings, at the same pixels-per-unit for every scene."""
+    cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam"))
+    sc.collection.objects.link(cam)
+    cam.data.type = "ORTHO"
+    cam.data.ortho_scale = ORTHO * max(width, height) / SIZE
+    cam.data.clip_end = 1000
+    cam.location = Vector((0, 0, 7.8)) + Vector((0, -cos(PITCH), sin(PITCH))) * 300
+    cam.rotation_euler.x = pi / 2 - PITCH
+    sc.camera = cam
+    sc.render.engine = "CYCLES"
+    sc.cycles.samples = 1                 # one hard sample per pixel = no anti-aliasing
+    sc.cycles.use_adaptive_sampling = False
+    sc.cycles.use_denoising = False
+    sc.cycles.pixel_filter_type = "BOX"
+    sc.cycles.filter_width = 0.01
+    sc.cycles.transparent_max_bounces = 64
+    sc.render.resolution_x, sc.render.resolution_y = width, height
+    sc.render.film_transparent = True
+    sc.render.image_settings.file_format = "PNG"
+    sc.render.image_settings.color_mode = "RGBA"
+    sc.view_settings.view_transform = "Standard"
+
+
+def render(sc, name):
+    d = os.path.join(ASSETS, name + ".imageset")
+    os.makedirs(d, exist_ok=True)
+    sc.render.filepath = os.path.join(d, name + ".png")
+    bpy.ops.render.render(write_still=True, scene=sc.name)
+    with open(os.path.join(d, "Contents.json"), "w") as fh:
+        json.dump({"images": [{"filename": name + ".png", "idiom": "universal", "scale": "1x"}],
+                   "info": {"author": "xcode", "version": 1}}, fh, indent=2)
+
+
+studio(scene, SIZE, SIZE)
 scene.frame_start, scene.frame_end = 0, total - 1
-
 # Check: a planted foot plus the pet's own movement must stay put on screen.
 soles = [[], []]
 for f in range(WALK):
@@ -354,16 +386,108 @@ for i, first in enumerate((0, WALK // 2)):
 
 names = [f"pet3d_{clip}{i if n > 1 else ''}" for clip, n in CLIPS.items() for i in range(n)]
 for f, name in enumerate(names):
-    d = os.path.join(ASSETS, name + ".imageset")
-    os.makedirs(d, exist_ok=True)
     scene.frame_set(f)
-    scene.render.filepath = os.path.join(d, name + ".png")
-    bpy.ops.render.render(write_still=True)
-    with open(os.path.join(d, "Contents.json"), "w") as fh:
-        json.dump({"images": [{"filename": name + ".png", "idiom": "universal", "scale": "1x"}],
-                   "info": {"author": "xcode", "version": 1}}, fh, indent=2)
+    render(scene, name)
 
-scene.render.filepath = "//render_"
-scene.frame_set(0)
+# --- Landing effects. Same camera framing, so PetView centers them on the landing spot. ---
+FX_W, FX_H, SMOKE_FRAMES = 240, 120, 16  # must match PetView
+pet_scene = scene
+scene = bpy.data.scenes.new("fx")        # link() puts new objects here
+bpy.context.window.scene = scene
+studio(scene, FX_W, FX_H)
+PX = SIZE / ORTHO
+rng = random.Random(7)
+
+
+def ground(u, v, up=0.0):
+    """Point on the ground that lands u right and v up from the feet, in pixels."""
+    return Vector((u / PX, v / PX / sin(PITCH), up))
+
+
+def crack_mesh(name, mat, dv, up, grow):
+    verts, faces = [], []
+
+    def strip(points, width):
+        base = len(verts)
+        for k, (u, v) in enumerate(points):
+            pu, pv = points[max(k - 1, 0)]
+            nu, nv = points[min(k + 1, len(points) - 1)]
+            du, dvv = nu - pu, nv - pv
+            n = max((du * du + dvv * dvv) ** 0.5, 1e-6)
+            w = width * (1 - k / (len(points) - 1)) / 2 + 0.35
+            verts.append(ground(u - dvv / n * w, v + du / n * w + dv, up))
+            verts.append(ground(u + dvv / n * w, v - du / n * w + dv, up))
+        faces.extend((base + 2 * k, base + 2 * k + 1, base + 2 * k + 3, base + 2 * k + 2)
+                     for k in range(len(points) - 1))
+
+    for path, width in CRACKS:
+        strip([(u * grow, v * grow) for u, v in path], width)
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    me.materials.append(mat)
+    return link(bpy.data.objects.new(name, me), None)
+
+
+CRACKS = []
+for i in range(11):
+    a = 2 * pi * (i + rng.uniform(-0.3, 0.3)) / 11
+    far = rng.uniform(62, 104)
+    path = [(0, 0)]
+    for k in range(1, 6):
+        q = a + rng.uniform(-0.28, 0.28)
+        path.append((far * k / 5 * cos(q), 0.25 * far * k / 5 * sin(q)))
+    CRACKS.append((path, 6.5))
+    fu, fv = path[3]
+    q = a + rng.choice((-0.8, 0.8))
+    CRACKS.append(([(fu, fv), (fu + 12 * cos(q), fv + 4 * sin(q)), (fu + 24 * cos(q + 0.3), fv + 7 * sin(q + 0.3))], 3))
+
+cracks = [[crack_mesh("crack", INK, 0, 0.05, g), crack_mesh("crack_edge", CHIP, -1.2, 0, g)] for g in (0.4, 0.75, 1)]
+
+puffs = []  # (object, direction, reach, height, size, delay)
+for i in range(18):
+    a = 2 * pi * (i + rng.uniform(-0.25, 0.25)) / 18
+    ob = ball("puff", None, (0, 0, 0), 60, 60, 54, seg=8)
+    ob.data.materials[0] = SMOKE
+    puffs.append((ob, a, rng.uniform(52, 92), rng.uniform(6, 34), rng.uniform(0.75, 1.25), rng.uniform(0, 0.12)))
+rocks = []
+for i in range(9):
+    ob = box("rock", None, (0, 0, 0), (1.3, 1.1, 1.0), ROCK)
+    rocks.append((ob, rng.choice((-1, 1)) * rng.uniform(25, 100), rng.uniform(45, 85), rng.uniform(0.6, 1.3)))
+
+
+def only(*groups):
+    keep = {o for g in groups for ob in g for o in (ob, *ob.children)}
+    for o in scene.objects:
+        if o.type == "MESH":
+            o.hide_render = o not in keep
+
+
+for i, group in enumerate(cracks):
+    only(group)
+    render(scene, f"pet3d_crack{i}")
+for f in range(SMOKE_FRAMES):
+    p = f / SMOKE_FRAMES
+    for ob, a, far, high, size, late in puffs:
+        q = min(max((p - late) / (1 - late), 0), 1)
+        out = 1 - (1 - q) ** 3
+        ob.location = ground((16 + far * out) * cos(a), 9 * sin(a) * out) + Vector((0, 0, (6 + high * q) / PX))
+        ob.scale = [max(size * (0.55 + 1.2 * q ** 0.5) * (1 - q ** 2.5), 0.001)] * 3
+        ob.rotation_euler = (0, a + q, a)
+    for ob, side, jump, size in rocks:
+        ob.location = ground(side * p, -6) + Vector((0, 0, max(4 * jump * p * (1 - p), 0) / PX))
+        ob.scale = [size * (1 if p < 0.85 else 0.5)] * 3
+        ob.rotation_euler = (9 * p, 7 * p, side)
+    back = [x[0] for x in puffs if sin(x[1]) >= 0]
+    front = [x[0] for x in puffs if sin(x[1]) < 0]
+    only(back)
+    render(scene, f"pet3d_smokeback{f}")
+    only(front, [x[0] for x in rocks])
+    render(scene, f"pet3d_smokefront{f}")
+
+for sc in (scene, pet_scene):
+    sc.render.filepath = "//render_"
+only(cracks[-1], [x[0] for x in puffs], [x[0] for x in rocks])
+bpy.context.window.scene = pet_scene
+pet_scene.frame_set(0)
 bpy.context.preferences.filepaths.save_version = 0
 bpy.ops.wm.save_as_mainfile(filepath=os.path.join(HERE, "pet.blend"))
