@@ -90,6 +90,9 @@ struct PetView: View {
     private let spriteSize: CGFloat = 72   // matches SIZE in art/pet.py
     private let bubbleOffset = CGSize(width: 36, height: -50)
 
+    // How far from the left and right edges he may stop; everywhere else he keeps walking
+    private let sideZone: CGFloat = 150
+
     // Window/canvas size (matches your Rectangle frame)
     private let canvasSize = CGSize(width: 1475, height: 925)
 
@@ -157,7 +160,8 @@ struct PetView: View {
     @MainActor
     private func bubblePosition() -> CGPoint {
         // desired bubble spot
-        let desiredX = pos.x + bubbleOffset.width
+        // Lean toward the middle so text near an edge isn't cut off
+        let desiredX = pos.x + (pos.x > canvasSize.width / 2 ? -bubbleOffset.width : bubbleOffset.width)
         let desiredY = pos.y + bubbleOffset.height
 
         // keep bubble roughly in bounds
@@ -222,11 +226,8 @@ struct PetView: View {
             pos.y = groundY()
         }
 
-        // Don't stop for a break while partly off screen
-        guard fullyOnScreen else { return }
-
-        // Occasionally switch behavior
-        if Int.random(in: 0...600) == 0 {
+        // Take a break on a bit under half of the passes through a side
+        if atSide, Int.random(in: 0..<100) == 0 {
             takeBreak(Bool.random() ? .idleStanding : .idleAnimating)
         }
     }
@@ -253,8 +254,10 @@ struct PetView: View {
         return canvasSize.height - dock - spriteSize / 2
     }
 
-    private var fullyOnScreen: Bool {
-        pos.x >= spriteSize / 2 && pos.x <= canvasSize.width - spriteSize / 2
+    /// Near the left or right edge but fully on screen: the only places he may stop.
+    private var atSide: Bool {
+        let fromEdge = min(pos.x, canvasSize.width - pos.x)
+        return fromEdge >= spriteSize / 2 && fromEdge <= sideZone
     }
 
     @MainActor
@@ -305,7 +308,7 @@ struct PetView: View {
         case .reading:
             if sinceScroll > busyEnds { startRunAroundScreenBehavior() }
         case .running, .idleStanding, .idleAnimating:
-            guard fullyOnScreen else { return }
+            guard atSide else { return }
             if sinceAny >= sleepAfter {
                 enter(.sleeping)
             } else if typingFor - sinceKey >= busyAfter {
