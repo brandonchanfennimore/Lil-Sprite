@@ -82,6 +82,151 @@ private enum Slam {
     }
 }
 
+/// One hand-drawn bubble. Shapes are sized for a range of text lengths.
+struct BubbleStyle {
+    let maxCharacters: Int
+    let padding: CGSize                     // around the text
+    let body: [(x: CGFloat, y: CGFloat)]    // fractions of the bubble's size
+    let tail: [(x: CGFloat, y: CGFloat)]    // points from the body's bottom-left (or right) corner; ends tuck inside it
+    let tip: CGPoint                        // the tail point that touches him, measured like `tail`
+    let target: CGPoint                     // where that tip goes, from his center, with the bubble to his right
+    var tailFromRight = false
+    var drawnToHisLeft = false              // as drawn, the bubble belongs on his left
+    var beside = false                      // level with his face; also used for any text when there's no room above him
+
+    static func fitting(_ text: String, roomAbove: Bool) -> BubbleStyle {
+        all.first { roomAbove ? text.count <= $0.maxCharacters : $0.beside }!  // the last one takes any length
+    }
+
+    static let all = [
+        // above him, tip on top of his head
+        BubbleStyle(maxCharacters: 2, padding: CGSize(width: 11, height: 9),
+            body: [(0.32, 1), (0.18, 0.96), (0, 0.46), (0.22, 0.08), (0.66, 0), (1, 0.5),
+                   (0.8, 1), (0.56, 1)],
+            tail: [(12.3, -5), (12.3, 0.5), (14, 8), (13.9, 13), (13, 18.6), (10.3, 24.5),
+                   (13.6, 20), (16, 15.5), (18, 9.2), (20.3, 0), (20.3, -5)],
+            tip: CGPoint(x: 10.3, y: 24.5), target: CGPoint(x: 10, y: -37)),
+        // above and to the side
+        BubbleStyle(maxCharacters: 4, padding: CGSize(width: 15, height: 13),
+            body: [(0.17, 0.95), (0.03, 0.72), (0, 0.38), (0.27, 0.14), (0.74, 0), (0.95, 0.27),
+                   (1, 0.76), (0.5, 1), (0.35, 0.97)],
+            tail: [(-14, -7), (-14, -1.7), (-7, 8.3), (-15.7, 12), (-13.5, 25.5), (-19.7, 27.8),
+                   (-9.2, 29.2), (-10.6, 15.5), (-4.1, 12.4), (-4.1, 7), (-6, -4.2), (-7, -11)],
+            tip: CGPoint(x: -19.7, y: 27.8), target: CGPoint(x: 14, y: -36), tailFromRight: true),
+        // above and to the side
+        BubbleStyle(maxCharacters: 7, padding: CGSize(width: 16, height: 10),
+            body: [(0.42, 0.98), (0.15, 0.94), (0, 0.5), (0.12, 0.1), (0.58, 0), (0.88, 0.1),
+                   (1, 0.46), (0.85, 0.96), (0.56, 0.98)],
+            tail: [(30.2, -5), (30.2, 0.5), (29.4, 8.6), (27.2, 13.6), (22.9, 19.9), (13.8, 29.2),
+                   (19.7, 25.5), (26.6, 19.9), (31.6, 13.6), (36.3, 6), (37.9, 0), (37.9, -5)],
+            tip: CGPoint(x: 13.8, y: 29.2), target: CGPoint(x: 20, y: -29)),
+        // above and to the side
+        BubbleStyle(maxCharacters: 10, padding: CGSize(width: 15, height: 12),
+            body: [(0.16, 0.94), (0.09, 0.93), (0, 0.58), (0.08, 0.22), (0.63, 0), (0.93, 0.1),
+                   (1, 0.42), (0.92, 0.8), (0.52, 1), (0.27, 0.96)],
+            tail: [(9.8, -7), (9.8, -1.7), (7.4, 13.6), (14.9, 18.9), (3.4, 29.9), (23, 21.1),
+                   (18, 11.8), (28, 0.8), (28, -5)],
+            tip: CGPoint(x: 3.4, y: 29.9), target: CGPoint(x: 19, y: -30)),
+        // beside him, tip at his cheek
+        BubbleStyle(maxCharacters: 12, padding: CGSize(width: 15, height: 10),
+            body: [(0.18, 1), (0.08, 1), (0, 0.56), (0.06, 0.18), (0.5, 0), (0.93, 0.18),
+                   (1, 0.5), (0.94, 0.98), (0.28, 1)],
+            tail: [(5, -12), (-0.5, -10), (-7.4, -8.4), (-13, -8.7), (-17.2, -9.8), (-10.5, -5),
+                   (-4.3, -1.8), (3.2, 0.4), (7, 0), (11, -7)],
+            tip: CGPoint(x: -17.2, y: -9.8), target: CGPoint(x: 30, y: -8), beside: true),
+        // its tail hangs off the far side, so the bubble is drawn to his left
+        BubbleStyle(maxCharacters: .max, padding: CGSize(width: 17, height: 11),
+            body: [(0.26, 1), (0.1, 0.96), (0, 0.55), (0.08, 0.14), (0.56, 0), (0.9, 0.1),
+                   (1, 0.48), (0.85, 1), (0.37, 1)],
+            tail: [(-3, -24), (1.7, -22.1), (4.9, -12.4), (10, -15.5), (16.6, -21.8), (16.3, -1.5),
+                   (11.1, -10.9), (6.6, -4), (3.6, 3.5), (-6.5, -5.2), (-12, -9)],
+            tip: CGPoint(x: 16.3, y: -1.5), target: CGPoint(x: 8, y: -42), tailFromRight: true, drawnToHisLeft: true),
+    ]
+}
+
+struct SpeechBubbleShape: Shape {
+    let style: BubbleStyle
+
+    func path(in rect: CGRect) -> Path {
+        var body = Path()
+        body.addLines(style.body.map {
+            CGPoint(x: rect.minX + $0.x * rect.width, y: rect.minY + $0.y * rect.height)
+        })
+        body.closeSubpath()
+        let edge = style.tailFromRight ? rect.maxX : rect.minX
+        var tail = Path()
+        tail.addLines(style.tail.map { CGPoint(x: edge + $0.x, y: rect.maxY + $0.y) })
+        tail.closeSubpath()
+        return body.union(tail)
+    }
+}
+
+/// The speech bubble, drawn at one pixel per point without smoothing: the sprite's own grid.
+/// The tail's tip sits at the center of this view's frame, so `position` places the tip.
+/// A view of its own so it redraws only when the text or side changes, not on every tick.
+struct PixelBubble: View {
+    let text: String
+    let mirrored: Bool
+    let roomAbove: Bool
+
+    private static let margin: CGFloat = 32  // room for the tail around the body
+    private var style: BubbleStyle { .fitting(text, roomAbove: roomAbove) }
+
+    var body: some View {
+        if let image = pixels() {
+            let tip = tip(in: CGSize(width: image.width, height: image.height))
+            Image(image, scale: 1, label: Text(text))
+                .interpolation(.none)
+                .offset(x: CGFloat(image.width) / 2 - tip.x, y: CGFloat(image.height) / 2 - tip.y)
+        }
+    }
+
+    private func tip(in size: CGSize) -> CGPoint {
+        let x = (style.tailFromRight ? size.width - Self.margin : Self.margin) + style.tip.x
+        let y = size.height - Self.margin + style.tip.y
+        return CGPoint(x: (mirrored ? size.width - x : x).rounded(), y: y.rounded())
+    }
+
+    private var smooth: some View {
+        let shape = SpeechBubbleShape(style: style)
+        return Text(text)
+            .font(.custom("Monaco", fixedSize: 10))  // still legible without smoothing
+            .multilineTextAlignment(.center)
+            .foregroundStyle(.black)
+            .offset(y: 2)  // looks centered under the peaked top
+            .padding(.horizontal, style.padding.width)
+            .padding(.vertical, style.padding.height)
+            .background {
+                ZStack {
+                    // Outline: black copies nudged one pixel each way. A stroke leaves stray pixels.
+                    ForEach(0..<9) { i in
+                        shape.offset(x: CGFloat(i % 3 - 1), y: CGFloat(i / 3 - 1)).fill(.black)
+                    }
+                    shape.fill(.white)
+                }
+                .scaleEffect(x: mirrored ? -1 : 1, y: 1)
+            }
+            .fixedSize()
+            .padding(Self.margin)
+    }
+
+    @MainActor
+    private func pixels() -> CGImage? {
+        var image: CGImage?
+        ImageRenderer(content: smooth).render { size, draw in
+            guard let context = CGContext(
+                data: nil, width: Int(size.width.rounded(.up)), height: Int(size.height.rounded(.up)),
+                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return }
+            context.setAllowsAntialiasing(false)
+            draw(context)
+            image = context.makeImage()
+        }
+        return image
+    }
+}
+
 struct PetView: View {
     @EnvironmentObject var model: PetWindowModel
 
@@ -121,6 +266,7 @@ struct PetView: View {
     @State private var slamPos: CGPoint = .zero
     @State private var slamAge: Int? = nil
     private let gravity: CGFloat = 1.1      // points per tick, per tick
+    private let standAfterLanding = 120     // ticks he stands still after getting up (2 s)
 
     // How long you've been typing / scrolling without a real pause, in seconds
     @State private var typingFor: Double = 0
@@ -137,7 +283,6 @@ struct PetView: View {
 
     // Visual sizes
     private let spriteSize: CGFloat = 72   // matches SIZE in art/pet.py
-    private let bubbleOffset = CGSize(width: 36, height: -50)
 
     // Window/canvas size (matches your Rectangle frame)
     private let canvasSize = CGSize(width: 1475, height: 925)
@@ -165,9 +310,7 @@ struct PetView: View {
             }
 
             if isTalking {
-                let bp = bubblePosition()
-                speechBubble(text: speechText)
-                    .position(x: bp.x, y: bp.y)
+                speechBubble
                     .transition(.opacity)
             }
         }
@@ -206,42 +349,21 @@ struct PetView: View {
 
     // MARK: - Speech bubble
 
-    private func speechBubble(text: String) -> some View {
-        Text(text)
-            .font(.system(size: 12, weight: .medium, design: .rounded))
-            .foregroundColor(.black)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(Color.white.opacity(0.95))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(Color.black.opacity(0.2), lineWidth: 1)
-            )
-            .fixedSize()
-    }
-
-    @MainActor
-    private func bubblePosition() -> CGPoint {
-        // desired bubble spot
+    private var speechBubble: some View {
+        // Never below him: near the top of the screen every line goes beside him, on one line
+        let roomAbove = pos.y >= 134
+        let text = roomAbove ? speechText : speechText.replacingOccurrences(of: "\n", with: " ")
+        let style = BubbleStyle.fitting(text, roomAbove: roomAbove)
         // Lean toward the middle so text near an edge isn't cut off
-        let desiredX = pos.x + (pos.x > canvasSize.width / 2 ? -bubbleOffset.width : bubbleOffset.width)
-        // Above his head, or below his feet when he walks near the top
-        let desiredY = pos.y + (pos.y < 110 ? -bubbleOffset.height : bubbleOffset.height)
+        let left = pos.x > canvasSize.width / 2
+        // His head is lower when he sits
+        let sitting: CGFloat = state == .typing || state == .reading ? 5 : 0
 
-        // keep bubble roughly in bounds
-        let half = spriteSize / 2
-        let minX = half
-        let maxX = canvasSize.width - half
-        let minY = half
-        let maxY = canvasSize.height - half
-
-        return CGPoint(
-            x: min(max(desiredX, minX), maxX),
-            y: min(max(desiredY, minY), maxY)
-        )
+        return PixelBubble(text: text, mirrored: left != style.drawnToHisLeft, roomAbove: roomAbove)
+            .position(
+                x: pos.x + (left ? -style.target.x : style.target.x),
+                y: pos.y + sitting + style.target.y
+            )
     }
 
     // MARK: - Main Loop
@@ -266,6 +388,8 @@ struct PetView: View {
 
                 if state == .waking || state == .landing, frame == state.frames.count - 1 {
                     let opening = state == .landing
+                    let gotUpAt = state.frames.count * state.ticksPerFrame
+                    if opening, let age = slamAge, age < gotUpAt + standAfterLanding { return }
                     startRunAroundScreenBehavior()
                     if opening { goingRight = pos.x < canvasSize.width / 2 }  // head into the screen
                     return
@@ -418,7 +542,7 @@ struct PetView: View {
         case .sleeping:
             if sinceAny < 1 {
                 enter(.waking)
-                say(["oh! hi", "5 more min...", "i was awake"])
+                say(["oh! hi", "5 more\nmin...", "i was awake"])
             }
         case .waking, .falling, .landing:
             break  // these end by themselves
